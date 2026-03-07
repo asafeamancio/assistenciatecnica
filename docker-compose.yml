@@ -1,0 +1,147 @@
+version: '3.8'
+
+# SuaAssistência — Docker Compose (Desenvolvimento)
+# Para produção, use: docker-compose -f docker-compose.prod.yml up
+
+services:
+
+  # ── PostgreSQL 15 ────────────────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-suaassistencia}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-devpassword}
+      POSTGRES_DB: ${DB_NAME:-suaassistencia}
+      # Otimizações para desenvolvimento
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=pt_BR.UTF-8"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"  # Exposto para acesso local (dev apenas)
+    networks:
+      - app-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-suaassistencia}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis 7 ──────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"  # Exposto para acesso local (dev apenas)
+    networks:
+      - app-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Backend FastAPI ───────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: runtime
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:-suaassistencia}:${DB_PASSWORD:-devpassword}@db/${DB_NAME:-suaassistencia}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-key-mude-em-producao-32chars}
+      ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      ENVIRONMENT: development
+      ACTIVE_MODULE: ${ACTIVE_MODULE:-assistance}
+      MAIN_DOMAIN: ${MAIN_DOMAIN:-localhost}
+      CLIENT_DOMAIN: ${CLIENT_DOMAIN:-localhost:5173}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      FIRST_ADMIN_EMAIL: ${FIRST_ADMIN_EMAIL:-admin@suaassistencia.com}
+      FIRST_ADMIN_PASSWORD: ${FIRST_ADMIN_PASSWORD:-Admin123!}
+      FIRST_ADMIN_NAME: ${FIRST_ADMIN_NAME:-Administrador}
+      UPLOAD_DIR: /app/uploads
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-10}
+    volumes:
+      - ./backend:/app                  # Hot reload em desenvolvimento
+      - uploads:/app/uploads
+    ports:
+      - "8000:8000"
+    networks:
+      - app-net
+    command: >
+      sh -c "
+        echo 'Aguardando banco...' &&
+        sleep 3 &&
+        echo 'Rodando migrations...' &&
+        alembic upgrade head &&
+        echo 'Rodando seed...' &&
+        python -m app.shared.utils.seed &&
+        echo 'Iniciando servidor...' &&
+        uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+      "
+
+  # ── Celery Worker ────────────────────────────────────────────────────────
+  celery:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: runtime
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:-suaassistencia}:${DB_PASSWORD:-devpassword}@db/${DB_NAME:-suaassistencia}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-key-mude-em-producao-32chars}
+      ENVIRONMENT: development
+    volumes:
+      - ./backend:/app
+    networks:
+      - app-net
+    command: celery -A app.core.celery_app worker --loglevel=info --concurrency=2
+
+  # ── Frontend React/Vite (Fase 5) ─────────────────────────────────────────
+  # Descomente quando o frontend for implementado
+  # frontend:
+  #   build:
+  #     context: ./frontend
+  #     dockerfile: Dockerfile
+  #   restart: unless-stopped
+  #   ports:
+  #     - "5173:5173"
+  #   networks:
+  #     - app-net
+  #   environment:
+  #     VITE_API_URL: http://localhost:8000/api
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  uploads:
+    driver: local
+
+networks:
+  app-net:
+    driver: bridge
