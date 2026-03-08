@@ -46,8 +46,9 @@ O sistema irá automaticamente:
 
 ### 4. Acessar
 - **API:** http://localhost:8000/api
-- **Docs (Swagger):** http://localhost:8000/api/docs
-- **ReDoc:** http://localhost:8000/api/redoc
+- **Health check:** http://localhost:8000/api/health
+- **Docs (Swagger):** http://localhost:8000/docs
+- **ReDoc:** http://localhost:8000/redoc
 
 ### 5. Fazer login
 ```bash

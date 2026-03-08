@@ -1,0 +1,36 @@
+# SuaAssistência — Backend Dependencies
+
+# Framework
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic[email]==2.10.4
+pydantic-settings==2.7.1
+python-multipart==0.0.20
+
+# Database
+sqlalchemy[asyncio]==2.0.36
+asyncpg==0.30.0
+alembic==1.14.1
+greenlet==3.1.1
+
+# Cache & Queue
+redis==5.2.1
+celery==5.4.0
+
+# Security
+python-jose[cryptography]==3.3.0
+bcrypt==4.2.1
+bleach==6.2.0
+
+# Rate Limiting
+slowapi==0.1.9
+
+# Logging
+structlog==24.4.0
+
+# HTTP Client (para integrações e testes)
+httpx==0.28.1
+
+# Testing
+pytest==8.3.4
+pytest-asyncio==0.25.0

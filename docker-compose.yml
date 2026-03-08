@@ -1,7 +1,4 @@
-version: '3.8'
-
 # SuaAssistência — Docker Compose (Desenvolvimento)
-# Para produção, use: docker-compose -f docker-compose.prod.yml up
 
 services:
 
@@ -13,8 +10,7 @@ services:
       POSTGRES_USER: ${DB_USER:-suaassistencia}
       POSTGRES_PASSWORD: ${DB_PASSWORD:-devpassword}
       POSTGRES_DB: ${DB_NAME:-suaassistencia}
-      # Otimizações para desenvolvimento
-      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=pt_BR.UTF-8"
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./backend/scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql:ro

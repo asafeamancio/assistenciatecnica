@@ -1,16 +1,17 @@
 """
 SuaAssistência — Módulo de Autenticação
-Endpoints: login, refresh token, logout, perfil atual.
+Endpoints: login, refresh, logout, perfil, troca de senha.
 
-Segurança implementada:
-- Rate limiting no login (5 tentativas/minuto por IP)
-- Refresh token em cookie httpOnly (nunca no localStorage)
-- Access token com 15 minutos de expiração
+Segurança:
+- Rate limiting no login (5/min por IP)
+- Refresh token em cookie httpOnly
+- Access token com 15 min de expiração
+- Lock temporário após 5 falhas
 - Logs de auditoria em toda ação crítica
-- Lock temporário após múltiplas falhas
 """
 
-from datetime import datetime, timezone
+import hashlib
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
 
@@ -43,12 +44,10 @@ from app.shared.schemas.auth import (
 router = APIRouter(prefix="/auth", tags=["Autenticação"])
 logger = structlog.get_logger()
 
-# Constante de segurança: não revelar se email existe
 INVALID_CREDENTIALS_MSG = "Email ou senha incorretos"
-MAX_FAILED_ATTEMPTS = 5  # Tentativas antes de bloquear conta
+MAX_FAILED_ATTEMPTS = 5
 
 
-# ─── Helper: Criar log de auditoria ──────────────────────────────────────────
 async def create_audit_log(
     db: AsyncSession,
     action: str,
@@ -68,17 +67,10 @@ async def create_audit_log(
         extra_data=extra_data or {},
     )
     db.add(log)
-    # Não faz commit aqui — será feito pelo contexto da sessão
 
 
-# ─── Helper: Definir cookie de refresh token ─────────────────────────────────
 def set_refresh_cookie(response: Response, refresh_token: str) -> None:
-    """
-    Define cookie httpOnly com refresh token.
-    httpOnly: JavaScript não consegue acessar.
-    Secure: Apenas HTTPS (habilitado em produção).
-    SameSite=Lax: Proteção CSRF.
-    """
+    """Define cookie httpOnly com refresh token."""
     response.set_cookie(
         key="refresh_token",
         value=refresh_token,
@@ -86,16 +78,14 @@ def set_refresh_cookie(response: Response, refresh_token: str) -> None:
         secure=settings.IS_PRODUCTION,
         samesite="lax",
         max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
-        path="/api/auth",  # Cookie restrito ao path de auth
+        path="/api/auth",
     )
 
 
-# ─── POST /auth/login ─────────────────────────────────────────────────────────
 @router.post(
     "/login",
     response_model=LoginResponse,
     summary="Login de usuário",
-    description="Autentica usuário e retorna access token + seta refresh token em cookie httpOnly.",
 )
 @limiter.limit(settings.RATE_LIMIT_LOGIN)
 async def login(
@@ -104,21 +94,14 @@ async def login(
     credentials: LoginRequest,
     db: AsyncSession = Depends(get_db),
 ) -> LoginResponse:
-    """
-    Realiza login do usuário.
-    - Rate limit: 5 tentativas/minuto por IP
-    - Bloqueia conta após 5 falhas consecutivas
-    - Loga tentativas de login (sucesso e falha)
-    """
+    """Autentica usuário. Rate limited, com lock após 5 falhas."""
     client_ip = request.client.host if request.client else "unknown"
 
-    # Busca usuário pelo email
     result = await db.execute(
         select(User).where(User.email == credentials.email.lower())
     )
     user = result.scalar_one_or_none()
 
-    # Verificação segura: não revela se email existe
     if not user:
         logger.warning("login_failed_user_not_found", email=credentials.email, ip=client_ip)
         raise HTTPException(
@@ -126,27 +109,22 @@ async def login(
             detail=INVALID_CREDENTIALS_MSG,
         )
 
-    # Verifica se conta está ativa
     if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Conta desativada. Entre em contato com o suporte.",
         )
 
-    # Verifica se conta está bloqueada temporariamente
     if user.locked_until and user.locked_until > datetime.now(timezone.utc):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Conta bloqueada temporariamente. Tente novamente mais tarde.",
+            detail="Conta bloqueada temporariamente. Tente novamente mais tarde.",
         )
 
-    # Verifica senha
     if not verify_password(credentials.password, user.password_hash):
-        # Incrementa contador de falhas
         user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
 
         if user.failed_login_attempts >= MAX_FAILED_ATTEMPTS:
-            from datetime import timedelta
             user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=15)
             logger.warning(
                 "account_locked",
@@ -154,8 +132,6 @@ async def login(
                 ip=client_ip,
                 attempts=user.failed_login_attempts,
             )
-
-        await db.commit()
 
         await create_audit_log(
             db,
@@ -171,13 +147,12 @@ async def login(
             detail=INVALID_CREDENTIALS_MSG,
         )
 
-    # Login bem-sucedido — reset de falhas
+    # Login bem-sucedido
     user.failed_login_attempts = 0
     user.locked_until = None
     user.last_login_at = datetime.now(timezone.utc)
     user.last_login_ip = client_ip
 
-    # Gera tokens
     token_data = TokenData(
         user_id=user.id,
         email=user.email,
@@ -188,13 +163,8 @@ async def login(
     access_token = create_access_token(token_data)
     refresh_token = create_refresh_token(user.id)
 
-    # Salva hash do refresh token (para invalidação futura)
-    import hashlib
     user.refresh_token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
 
-    await db.commit()
-
-    # Log de auditoria
     await create_audit_log(
         db,
         action="login_success",
@@ -205,9 +175,7 @@ async def login(
     )
     await db.commit()
 
-    # Define cookie httpOnly
     set_refresh_cookie(response, refresh_token)
-
     logger.info("login_success", user_id=str(user.id), role=user.role)
 
     return LoginResponse(
@@ -216,23 +184,18 @@ async def login(
     )
 
 
-# ─── POST /auth/refresh ────────────────────────────────────────────────────────
 @router.post(
     "/refresh",
     response_model=RefreshResponse,
     summary="Renovar access token",
-    description="Usa o refresh token do cookie httpOnly para emitir novo access token.",
 )
-async def refresh_token(
+async def refresh_token_endpoint(
     request: Request,
     response: Response,
     refresh_token: Optional[str] = Cookie(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> RefreshResponse:
-    """
-    Renova o access token usando o refresh token do cookie httpOnly.
-    Implementa rotação de refresh token para maior segurança.
-    """
+    """Renova access token via refresh token do cookie httpOnly."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Sessão expirada. Faça login novamente.",
@@ -241,30 +204,27 @@ async def refresh_token(
     if not refresh_token:
         raise credentials_exception
 
-    # Verifica e decodifica refresh token
     try:
         user_id = verify_refresh_token(refresh_token)
     except HTTPException:
         raise credentials_exception
 
-    # Busca usuário
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
 
     if not user or not user.is_active:
         raise credentials_exception
 
-    # Valida que o refresh token corresponde ao armazenado
-    import hashlib
+    # Valida hash do refresh token armazenado
     token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
     if user.refresh_token_hash != token_hash:
-        # Possível roubo de token — invalida tudo
+        # Possível roubo de token
         user.refresh_token_hash = None
         await db.commit()
         logger.warning("refresh_token_reuse_detected", user_id=str(user.id))
         raise credentials_exception
 
-    # Gera novos tokens (rotação)
+    # Rotação de tokens
     token_data = TokenData(
         user_id=user.id,
         email=user.email,
@@ -275,22 +235,18 @@ async def refresh_token(
     new_access_token = create_access_token(token_data)
     new_refresh_token = create_refresh_token(user.id)
 
-    # Atualiza hash do refresh token
     user.refresh_token_hash = hashlib.sha256(new_refresh_token.encode()).hexdigest()
     await db.commit()
 
-    # Renova cookie
     set_refresh_cookie(response, new_refresh_token)
 
     return RefreshResponse(access_token=new_access_token)
 
 
-# ─── POST /auth/logout ────────────────────────────────────────────────────────
 @router.post(
     "/logout",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Logout",
-    description="Invalida refresh token e remove cookie.",
 )
 async def logout(
     request: Request,
@@ -298,21 +254,13 @@ async def logout(
     current_user: TokenData = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """
-    Realiza logout do usuário:
-    - Invalida refresh token no banco
-    - Remove cookie httpOnly
-    - Registra log de auditoria
-    """
-    # Invalida refresh token no banco
+    """Invalida refresh token e remove cookie."""
     result = await db.execute(select(User).where(User.id == current_user.user_id))
     user = result.scalar_one_or_none()
 
     if user:
         user.refresh_token_hash = None
-        await db.commit()
 
-    # Log de auditoria
     client_ip = request.client.host if request.client else "unknown"
     await create_audit_log(
         db,
@@ -322,18 +270,14 @@ async def logout(
     )
     await db.commit()
 
-    # Remove cookie
     response.delete_cookie(key="refresh_token", path="/api/auth")
-
     logger.info("logout", user_id=str(current_user.user_id))
 
 
-# ─── GET /auth/me ─────────────────────────────────────────────────────────────
 @router.get(
     "/me",
     response_model=UserPublic,
     summary="Dados do usuário atual",
-    description="Retorna informações do usuário autenticado.",
 )
 async def get_me(
     current_user: TokenData = Depends(get_current_user),
@@ -352,7 +296,6 @@ async def get_me(
     return UserPublic.model_validate(user)
 
 
-# ─── POST /auth/change-password ───────────────────────────────────────────────
 @router.post(
     "/change-password",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -364,7 +307,7 @@ async def change_password(
     current_user: TokenData = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """Permite ao usuário alterar sua própria senha."""
+    """Altera senha do usuário. Invalida todas as sessões."""
     result = await db.execute(select(User).where(User.id == current_user.user_id))
     user = result.scalar_one_or_none()
 
@@ -378,8 +321,7 @@ async def change_password(
         )
 
     user.password_hash = hash_password(data.new_password)
-    user.refresh_token_hash = None  # Invalida todas as sessões
-    await db.commit()
+    user.refresh_token_hash = None
 
     client_ip = request.client.host if request.client else "unknown"
     await create_audit_log(
