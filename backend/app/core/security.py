@@ -9,7 +9,9 @@ from typing import Optional
 from uuid import UUID
 
 import bcrypt
-from fastapi import Cookie, Depends, HTTPException, status
+import bleach
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from pydantic import BaseModel
 
@@ -45,8 +47,7 @@ class TokenPair(BaseModel):
 def hash_password(plain_password: str) -> str:
     """
     Gera hash bcrypt da senha.
-    NUNCA armazene senhas em plain text.
-    Custo padrão 12 (bom equilíbrio segurança/performance).
+    Custo 12 (bom equilíbrio segurança/performance).
     """
     salt = bcrypt.gensalt(rounds=12)
     hashed = bcrypt.hashpw(plain_password.encode("utf-8"), salt)
@@ -54,10 +55,7 @@ def hash_password(plain_password: str) -> str:
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """
-    Verifica se a senha corresponde ao hash.
-    Usa comparação segura contra timing attacks.
-    """
+    """Verifica senha contra hash bcrypt (seguro contra timing attacks)."""
     return bcrypt.checkpw(
         plain_password.encode("utf-8"),
         hashed_password.encode("utf-8"),
@@ -66,10 +64,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 # ─── JWT — Access Token ─────────────────────────────────────────────────────
 def create_access_token(data: TokenData) -> str:
-    """
-    Cria JWT de curta duração (15 minutos por padrão).
-    Contém: user_id, email, role, tenant_id, name.
-    """
+    """Cria JWT de curta duração (15 min padrão)."""
     now = datetime.now(timezone.utc)
     expire = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
 
@@ -89,9 +84,8 @@ def create_access_token(data: TokenData) -> str:
 
 def create_refresh_token(user_id: UUID) -> str:
     """
-    Cria JWT de longa duração (7 dias por padrão).
+    Cria JWT de longa duração (7 dias padrão).
     Armazenado em cookie httpOnly — nunca no localStorage.
-    Contém apenas user_id para minimizar dados expostos.
     """
     now = datetime.now(timezone.utc)
     expire = now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
@@ -107,11 +101,7 @@ def create_refresh_token(user_id: UUID) -> str:
 
 
 def verify_token(token: str, token_type: str = "access") -> TokenData:
-    """
-    Verifica e decodifica um JWT.
-    Valida assinatura, expiração e tipo do token.
-    Lança HTTPException 401 se inválido.
-    """
+    """Verifica e decodifica um JWT. Lança 401 se inválido."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Token inválido ou expirado",
@@ -127,11 +117,9 @@ def verify_token(token: str, token_type: str = "access") -> TokenData:
     except JWTError:
         raise credentials_exception
 
-    # Valida tipo do token
     if payload.get("type") != token_type:
         raise credentials_exception
 
-    # Extrai e valida campos obrigatórios
     user_id = payload.get("sub")
     if not user_id:
         raise credentials_exception
@@ -145,7 +133,7 @@ def verify_token(token: str, token_type: str = "access") -> TokenData:
             name=payload.get("name", ""),
         )
 
-    # Para refresh token, retorna apenas user_id
+    # Refresh token: retorna apenas user_id
     return TokenData(
         user_id=UUID(user_id),
         email="",
@@ -161,23 +149,13 @@ def verify_refresh_token(token: str) -> UUID:
 
 
 # ─── Dependencies de Autenticação ───────────────────────────────────────────
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ) -> TokenData:
-    """
-    Dependency: extrai e valida o usuário do Bearer token.
-    Lança 401 se não autenticado.
-
-    Uso:
-        @router.get("/rota")
-        async def rota(current_user: TokenData = Depends(get_current_user)):
-            ...
-    """
+    """Dependency: extrai e valida o usuário do Bearer token. Lança 401 se ausente."""
     if not credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -191,10 +169,7 @@ async def get_current_user(
 async def get_current_user_optional(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ) -> Optional[TokenData]:
-    """
-    Dependency: retorna usuário se autenticado, None caso contrário.
-    Para rotas com acesso misto (público + autenticado).
-    """
+    """Dependency: retorna usuário se autenticado, None caso contrário."""
     if not credentials:
         return None
     try:
@@ -206,16 +181,8 @@ async def get_current_user_optional(
 # ─── RoleChecker — Sistema de Permissões ────────────────────────────────────
 class RoleChecker:
     """
-    Dependency reutilizável para verificar roles nas rotas.
+    Dependency reutilizável para verificar roles.
     Lança 403 se o usuário não tiver a role necessária.
-
-    Uso:
-        allow_admin = RoleChecker([Role.ADMIN])
-        allow_tech = RoleChecker([Role.ADMIN, Role.TECHNICIAN])
-
-        @router.get("/admin-only")
-        async def rota(token: TokenData = Depends(allow_admin)):
-            ...
     """
 
     def __init__(self, allowed_roles: list[str]):
@@ -228,12 +195,12 @@ class RoleChecker:
         if token_data.role not in self.allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Acesso negado. Perfil '{token_data.role}' não tem permissão para esta ação.",
+                detail="Acesso negado para este perfil",
             )
         return token_data
 
 
-# ─── Instâncias pré-configuradas de RoleChecker ─────────────────────────────
+# Instâncias pré-configuradas
 allow_admin = RoleChecker([Role.ADMIN])
 allow_technician = RoleChecker([Role.ADMIN, Role.TECHNICIAN])
 allow_shopkeeper = RoleChecker([Role.ADMIN, Role.SHOPKEEPER])
@@ -241,17 +208,12 @@ allow_all_roles = RoleChecker(Role.ALL)
 
 
 # ─── Sanitização de Input ───────────────────────────────────────────────────
-import bleach
-
-ALLOWED_TAGS: list[str] = []          # Nenhuma tag HTML permitida
+ALLOWED_TAGS: list[str] = []
 ALLOWED_ATTRIBUTES: dict = {}
 
 
 def sanitize_input(text: Optional[str]) -> Optional[str]:
-    """
-    Sanitiza input de texto removendo HTML/scripts maliciosos.
-    Usar em TODOS os campos de texto livre antes de salvar no banco.
-    """
+    """Sanitiza texto removendo HTML/scripts. Usar antes de salvar no banco."""
     if text is None:
         return None
     return bleach.clean(text, tags=ALLOWED_TAGS, attributes=ALLOWED_ATTRIBUTES, strip=True)

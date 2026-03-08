@@ -1,0 +1,13 @@
+[project]
+name = "suaassistencia"
+version = "0.1.0"
+description = "Plataforma SaaS modular para assistências técnicas"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
